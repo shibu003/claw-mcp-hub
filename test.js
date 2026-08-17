@@ -50,6 +50,38 @@ assert.strictEqual(fs.readFileSync(cfgPath, 'utf8'), before);
 assert.ok(out.includes('dry run'));
 assert.ok(out.includes('3 entries'));
 assert.strictEqual(fs.existsSync(path.join(home, '.mcp-hub')), false);
+
+// migrate -> revert round trip. --no-service keeps launchd/systemd out of the test.
+const run = (...args) =>
+  execFileSync(process.execPath, [path.join(__dirname, 'index.js'), ...args], {
+    env: { ...process.env, HOME: home },
+    encoding: 'utf8',
+  });
+
+run('migrate', '--no-service');
+const migrated = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+assert.deepStrictEqual(migrated.mcpServers.obsidian, {
+  type: 'http',
+  url: 'http://127.0.0.1:9101/servers/obsidian/mcp',
+});
+assert.deepStrictEqual(migrated.mcpServers.playwright, fixture.mcpServers.playwright);
+assert.deepStrictEqual(migrated.mcpServers.context7, fixture.mcpServers.context7);
+
+const serversPath = path.join(home, '.mcp-hub', 'servers.json');
+assert.strictEqual(fs.statSync(serversPath).mode & 0o777, 0o600, 'servers.json holds API keys');
+assert.strictEqual(JSON.parse(fs.readFileSync(serversPath, 'utf8')).mcpServers.obsidian.env.K, 'v');
+
+// Claude Code keeps writing this file after the migration; revert must not undo that.
+const after = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+after.numStartups = 999;
+fs.writeFileSync(cfgPath, JSON.stringify(after));
+
+run('revert');
+const reverted = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+assert.deepStrictEqual(reverted.mcpServers, fixture.mcpServers);
+assert.deepStrictEqual(reverted.projects['/b'].mcpServers, fixture.projects['/b'].mcpServers);
+assert.strictEqual(reverted.numStartups, 999, 'unrelated state survives revert');
+
 fs.rmSync(home, { recursive: true, force: true });
 
 console.log('ok');

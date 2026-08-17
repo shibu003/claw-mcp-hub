@@ -43,7 +43,10 @@ claw-mcp-hub — /Users/you/.claude.json
 ```
 
 Options: `--port N` (default 9101), `--exclude REGEX` (repeatable, keeps matching
-servers local), `--dry-run`.
+servers local), `--dry-run`, `--no-service` (write the config, start the hub yourself).
+
+**Quit Claude Code before migrating.** It writes `~/.claude.json` itself, and the last
+writer wins.
 
 ## What it does and doesn't touch
 
@@ -54,12 +57,31 @@ servers local), `--dry-run`.
   over the same tab. Add your own with `--exclude`.
 - Same server name with **different** config in two projects → the second gets its own
   hub entry (`name-2`). Identical configs collapse into one process.
-- Backs up `~/.claude.json` to `~/.claude.json.claw-backup-<timestamp>` before writing.
-  `revert` restores the newest one and removes the service.
+- Project-scoped **`.mcp.json` files are reported but never rewritten** — they are
+  committed to repos, and pointing one at `127.0.0.1` would break every teammate who
+  hasn't run a hub.
+- Backs up `~/.claude.json` to `~/.claude.json.claw-backup-<timestamp>` before writing,
+  and writes via temp+rename so a crash can't truncate it. `revert` restores **only the
+  MCP entries** from the newest backup — Claude Code keeps writing its own state into
+  that file, and rolling all of it back would throw that away — then removes the service.
 - If the port is already listening it writes the config but **does not** install the
   service — two hubs on one port just crash-loop each other.
 
 Restart open Claude Code sessions afterwards; they read the config at startup.
+
+## What you give up
+
+One process serving every session is the whole point, and it is also the cost:
+
+- **Server state is now shared.** A server that keeps per-connection state — a working
+  directory, a login, a cursor — sees all your sessions as one client. Most servers
+  (files, docs, search) don't care. Ones that drive a single external thing do; that's
+  why browser servers are excluded by default.
+- **The hub port has no authentication.** `mcp-proxy` doesn't offer any, so any process
+  running as you on this machine can call your MCP servers with your keys. It binds to
+  `127.0.0.1` only, so nothing off-machine can reach it. On a machine you share with
+  other people, don't do this.
+- **macOS and Linux only.** No Windows service support.
 
 ## Your API keys
 
