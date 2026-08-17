@@ -1,0 +1,13 @@
+{
+  "name": "claw-mcp-hub",
+  "version": "0.1.0",
+  "description": "Move Claude Code's stdio MCP servers behind one shared hub process, and put it back if you don't like it.",
+  "bin": { "claw-mcp-hub": "index.js" },
+  "main": "index.js",
+  "files": ["index.js", "README.md", "LICENSE"],
+  "scripts": { "test": "node test.js" },
+  "engines": { "node": ">=18" },
+  "keywords": ["mcp", "claude-code", "model-context-protocol", "mcp-proxy"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/shibu003/claw-mcp-hub.git" }
+}

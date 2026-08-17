@@ -1,0 +1,7 @@
+node_modules/
+*.log
+servers.json
+.env*
+.dev.vars*
+*.claw-backup-*
+.DS_Store
