@@ -9,16 +9,28 @@ const { execFileSync } = require('child_process');
 const { collect, plan, probeStdio } = require('./index.js');
 
 // Two fake stdio MCP servers: one answers initialize, one dies on startup.
-const ANSWERS = `process.stdin.once('data', () => process.stdout.write(JSON.stringify({
-  jsonrpc: '2.0', id: 1,
-  result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'fake', version: '0' } },
-}) + '\\n'))`;
+const ANSWERS = `let b = '';
+process.stdin.on('data', (d) => {
+  b += d;
+  let i;
+  while ((i = b.indexOf('\\n')) >= 0) {
+    const line = b.slice(0, i); b = b.slice(i + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === 'initialize') say({ id: m.id, result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'fake', version: '0' } } });
+    else if (m.method === 'tools/list') say({ id: m.id, result: { tools: [{ name: 'ping', inputSchema: { type: 'object' } }] } });
+  }
+});
+function say(o) { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n'); }`;
 const DIES = `console.error('ImportError: boom'); process.exit(1)`;
 const node = process.execPath;
 
-assert.strictEqual(probeStdio({ command: node, args: ['-e', ANSWERS] }, 10000), null);
-assert.match(probeStdio({ command: node, args: ['-e', DIES] }, 10000), /ImportError/);
-assert.match(probeStdio({ command: 'definitely-not-a-real-binary', args: [] }, 10000), /not found/);
+const probed = probeStdio({ command: node, args: ['-e', ANSWERS] }, 10000);
+assert.strictEqual(probed.ok, true);
+assert.strictEqual(probed.tools, 1, 'tools/list is asked for and counted');
+assert.ok(probed.ms >= 0);
+assert.match(probeStdio({ command: node, args: ['-e', DIES] }, 10000).error, /ImportError/);
+assert.match(probeStdio({ command: 'definitely-not-a-real-binary', args: [] }, 10000).error, /not found/);
 
 const good = { type: 'stdio', command: node, args: ['-e', ANSWERS], env: { K: 'v' } };
 const goodV2 = { type: 'stdio', command: node, args: ['-e', ANSWERS, 'v2'] };
@@ -26,7 +38,9 @@ const fixture = {
   mcpServers: {
     obsidian: good,
     context7: { type: 'http', url: 'https://mcp.context7.com/mcp' },
-    playwright: { type: 'stdio', command: 'npx', args: ['@playwright/mcp@latest'] },
+    // name matches the stateful pattern, so it is never migrated; not a real binary, so
+    // the test never launches a browser
+    playwright: { type: 'stdio', command: 'playwright-mcp-not-installed', args: [] },
     broken: { type: 'stdio', command: node, args: ['-e', DIES] },
   },
   projects: {
@@ -60,6 +74,7 @@ const run = (...args) =>
   execFileSync(node, [path.join(__dirname, 'index.js'), ...args], {
     env: { ...process.env, HOME: home },
     encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
 
 const dry = run('migrate', '--dry-run');
@@ -72,6 +87,14 @@ assert.match(dry, /check broken \.\.\. FAILED/);
 assert.match(dry, /keep {2}\(global\) :: broken \(it does not start/);
 assert.match(dry, /check obsidian \.\.\. starts ok/);
 assert.ok(dry.includes('3 entries'), dry);
+
+// doctor is read-only and names the real cause of a failure
+const doc = run('doctor');
+assert.strictEqual(fs.readFileSync(cfgPath, 'utf8'), before, 'doctor writes nothing');
+assert.match(doc, /broken\s+FAIL/);
+assert.match(doc, /ImportError: boom/);
+assert.match(doc, /obsidian\s+ok/);
+assert.match(doc, /configured in more than one scope/);
 
 // migrate -> revert round trip. --no-service keeps launchd/systemd out of the test.
 run('migrate', '--no-service');
@@ -90,6 +113,22 @@ assert.strictEqual(fs.statSync(serversPath).mode & 0o777, 0o600, 'servers.json h
 assert.strictEqual(hubCfg.obsidian.env.K, 'v');
 assert.ok(!hubCfg.broken, 'a server that fails preflight never reaches the hub config');
 assert.ok(fs.readFileSync(path.join(home, '.mcp-hub', 'run.sh'), 'utf8').includes('--port 9101'));
+
+// bundles: a named subset of the hub, applied to one project
+assert.match(run('bundle'), /hub servers: obsidian/);
+run('bundle', 'set', 'minimal', 'obsidian');
+assert.match(run('bundle'), /minimal: obsidian/);
+assert.throws(
+  () => run('bundle', 'set', 'bad', 'nope'),
+  /not in the hub/,
+  'a bundle can only name servers the hub actually has',
+);
+run('bundle', 'apply', 'minimal', '/a');
+const bundled = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+assert.deepStrictEqual(Object.keys(bundled.projects['/a'].mcpServers), ['obsidian']);
+assert.strictEqual(bundled.projects['/a'].mcpServers.obsidian.type, 'http');
+// applying a bundle must not become what `revert` rolls back to
+assert.strictEqual(fs.readdirSync(home).filter((f) => f.includes('.claw-backup-')).length, 1);
 
 // Claude Code keeps writing this file after the migration; revert must not undo that.
 const after = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));

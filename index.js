@@ -103,40 +103,165 @@ function sharedConfigs(cfg) {
   return found;
 }
 
-// Speak one round of MCP to a stdio server: send initialize, expect a result back.
-// Returns null when the server answers, or a short reason when it doesn't.
+// Start a stdio server and speak MCP to it: initialize, then ask what tools it has.
+// Returns { ok: true, ms, tools } or { ok: false, error } — nothing is left running.
 function probeStdio(server, timeout = 60000) {
-  const req = JSON.stringify({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
+  const msg = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+  const input =
+    msg(1, 'initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
       clientInfo: { name: 'claw-mcp-hub', version: '0' },
-    },
-  });
+    }) +
+    JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n' +
+    msg(2, 'tools/list', {});
+
+  const started = Date.now();
   const r = spawnSync(server.command, server.args, {
-    input: req + '\n',
+    input,
     env: { ...process.env, ...server.env },
     encoding: 'utf8',
     timeout,
     killSignal: 'SIGKILL',
     maxBuffer: 8 * 1024 * 1024,
   });
-  if (r.error && r.error.code === 'ENOENT') return `${server.command} not found`;
-  if (r.error && r.error.code === 'ETIMEDOUT') return `no answer in ${Math.round(timeout / 1000)}s`;
-  if (r.error) return r.error.code || String(r.error.message).slice(0, 60);
+  const ms = Date.now() - started;
+
+  const fail = (error) => ({ ok: false, error });
+  if (r.error && r.error.code === 'ENOENT') return fail(`${server.command} not found`);
+  if (r.error && r.error.code === 'ETIMEDOUT') return fail(`no answer in ${Math.round(timeout / 1000)}s`);
+  if (r.error) return fail(r.error.code || String(r.error.message).slice(0, 60));
+
+  let started_ok = false;
+  let tools = null;
   for (const line of (r.stdout || '').split('\n')) {
     if (!line.trim().startsWith('{')) continue;
+    let m;
     try {
-      const msg = JSON.parse(line);
-      if (msg.result && msg.result.protocolVersion) return null;
-      if (msg.error) return String(msg.error.message).slice(0, 60);
-    } catch {}
+      m = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (m.id === 1 && m.result && m.result.protocolVersion) started_ok = true;
+    if (m.id === 1 && m.error) return fail(String(m.error.message).slice(0, 60));
+    if (m.id === 2 && m.result && Array.isArray(m.result.tools)) tools = m.result.tools.length;
   }
-  const stderr = (r.stderr || '').trim().split('\n').filter(Boolean).pop() || 'no MCP response';
-  return stderr.slice(0, 80);
+  if (started_ok) return { ok: true, ms, tools };
+  // Node and Python both bury the real cause in a stack dump; the tail is usually the
+  // version banner. Take the first line that looks like a cause instead.
+  const lines = (r.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const cause =
+    lines.find((l) => /error|not found|no such|cannot|traceback|refused|denied/i.test(l)) ||
+    lines[0] ||
+    'started but never answered initialize';
+  return fail(cause.slice(0, 100));
+}
+
+// Which processes on this machine belong to a configured server? Matched on the
+// distinctive argument (the package name), plus the name npx/uvx gives the child:
+// `@playwright/mcp@latest` also runs as `playwright-mcp`.
+function processMatchers(server) {
+  const out = [];
+  for (const a of server.args || []) {
+    if (!a || a.startsWith('-')) continue;
+    out.push(a);
+    const alt = a.replace(/@[^@/]*$/, '').replace(/^@/, '').replace(/\//g, '-');
+    if (alt && alt !== a) out.push(alt);
+  }
+  return out;
+}
+
+function psList() {
+  const r = spawnSync('ps', ['ax', '-o', 'pid=,rss=,args='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (r.status !== 0) return null; // ps is unavailable (some sandboxes); callers degrade
+  return (r.stdout || '')
+    .split('\n')
+    .map((l) => l.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/))
+    .filter(Boolean)
+    .map((m) => ({ pid: Number(m[1]), rss: Number(m[2]), args: m[3] }));
+}
+
+const MB = (kb) => `${(kb / 1024).toFixed(0)} MB`;
+
+function doctor(opts) {
+  const cfg = readJSON(CLAUDE_JSON);
+  const entries = collect(cfg).filter((e) => isStdio(e.server));
+  const procs = psList();
+  const self = process.pid;
+
+  // Group identical configs: the same server in five projects is one thing, five times.
+  const groups = new Map();
+  for (const e of entries) {
+    const sig = JSON.stringify([e.server.command, e.server.args || [], e.server.env || {}]);
+    const g = groups.get(sig) || { name: e.name, server: e.server, scopes: [] };
+    g.scopes.push(e.scope === null ? '(global)' : e.scope);
+    groups.set(sig, g);
+  }
+
+  console.log(`claw-mcp-hub doctor — ${CLAUDE_JSON}`);
+  console.log(`  ${entries.length} stdio entries, ${groups.size} distinct servers\n`);
+
+  const w = (s, n) => String(s).padEnd(n);
+  console.log(`  ${w('server', 22)}${w('starts', 9)}${w('time', 8)}${w('tools', 7)}${w('running now', 14)}scopes`);
+
+  let liveRss = 0;
+  let liveCount = 0;
+  let totalTools = 0;
+  let hubbableProcs = 0;
+  let hubbableRss = 0;
+  const hubbable = [];
+  const broken = [];
+  for (const g of groups.values()) {
+    const matchers = processMatchers(g.server);
+    const mine = (procs || []).filter(
+      (p) => p.pid !== self && matchers.some((m) => p.args.includes(m)),
+    );
+    const rss = mine.reduce((a, p) => a + p.rss, 0);
+    liveRss += rss;
+    liveCount += mine.length;
+
+    const r = opts.noPreflight ? { ok: true, tools: null, ms: null } : probeStdio(g.server, opts.timeout);
+    if (!r.ok) broken.push({ name: g.name, error: r.error });
+    if (r.ok && r.tools) totalTools += r.tools;
+    const stateful = STATEFUL.test(g.name);
+    if (r.ok && !stateful) {
+      hubbable.push(g.name);
+      hubbableProcs += mine.length;
+      hubbableRss += rss;
+    }
+
+    console.log(
+      `  ${w(g.name, 22)}${w(opts.noPreflight ? 'skipped' : r.ok ? 'ok' : 'FAIL', 9)}${w(r.ok && r.ms !== null ? `${(r.ms / 1000).toFixed(1)}s` : '-', 8)}` +
+        `${w(r.ok && r.tools !== null && r.tools !== undefined ? r.tools : '-', 7)}` +
+        `${w(procs ? (mine.length ? `${mine.length} × ${MB(rss)}` : '-') : '?', 14)}` +
+        `${g.scopes.length > 2 ? `${g.scopes.length} scopes` : g.scopes.join(', ')}`,
+    );
+    if (!r.ok) console.log(`  ${w('', 22)}└─ ${r.error}`);
+  }
+
+  console.log('');
+  if (procs) {
+    console.log(`  running now  : ${liveCount} processes, ${MB(liveRss)} resident`);
+    if (hubbable.length) {
+      console.log(
+        `  behind a hub : ${hubbable.join(', ')} — ${hubbableProcs} process(es) / ${MB(hubbableRss)} today,` +
+          ` ${hubbable.length} regardless of how many sessions you open`,
+      );
+    }
+  } else {
+    console.log('  running now  : ps unavailable, skipped');
+  }
+  if (totalTools) console.log(`  tool definitions across all of them: ${totalTools}`);
+  if (broken.length) {
+    console.log(`\n  ${broken.length} server(s) do not start: ${broken.map((b) => b.name).join(', ')}`);
+    console.log('  Fix or remove them. Behind a shared hub, one of these takes the rest down.');
+  }
+  const dupes = [...groups.values()].filter((g) => g.scopes.length > 1);
+  if (dupes.length) {
+    console.log(`\n  ${dupes.length} server(s) configured in more than one scope — a hub runs them once:`);
+    for (const d of dupes) console.log(`    ${d.name}: ${d.scopes.length} scopes`);
+  }
+  console.log('\n  claw-mcp-hub migrate --dry-run   to see what folding these into one hub would do');
 }
 
 function portInUse(port) {
@@ -252,9 +377,9 @@ function migrate(opts) {
   if (!opts.noPreflight) {
     for (const [hubName, server] of Object.entries(hub)) {
       process.stdout.write(`  check ${hubName} ... `);
-      const err = probeStdio(server, opts.timeout);
-      console.log(err ? `FAILED: ${err} — keeping it local` : 'starts ok');
-      if (err) delete hub[hubName];
+      const r = probeStdio(server, opts.timeout);
+      console.log(r.ok ? `starts ok (${(r.ms / 1000).toFixed(1)}s)` : `FAILED: ${r.error} — keeping it local`);
+      if (!r.ok) delete hub[hubName];
     }
   }
   const rewrites = planned.filter((r) => hub[r.hubName]);
@@ -348,10 +473,77 @@ function revert() {
   console.log(`left     ${path.join(HUB_DIR, 'servers.json')} (delete it yourself — it holds your API keys)`);
 }
 
+const BUNDLES = () => path.join(HUB_DIR, 'bundles.json');
+const SERVERS = () => path.join(HUB_DIR, 'servers.json');
+
+// A bundle is a named subset of the hub's servers. Pointing a project at one is how you
+// stop every project from loading every server — the hub already has them all running,
+// so this costs nothing at runtime; it only decides what each session sees.
+function bundle(argv, opts) {
+  const hubServers = fs.existsSync(SERVERS()) ? Object.keys(readJSON(SERVERS()).mcpServers || {}) : [];
+  const all = fs.existsSync(BUNDLES()) ? readJSON(BUNDLES()) : {};
+  const [sub, name, arg] = argv;
+
+  if (!sub || sub === 'list') {
+    if (!hubServers.length) return console.log('no hub yet — run `claw-mcp-hub migrate` first.');
+    console.log(`hub servers: ${hubServers.join(', ')}`);
+    const names = Object.keys(all);
+    if (!names.length) return console.log('no bundles yet — `claw-mcp-hub bundle set <name> a,b`');
+    for (const n of names) console.log(`  ${n}: ${all[n].join(', ')}`);
+    return;
+  }
+
+  if (sub === 'set') {
+    if (!name || !arg) return usageError('bundle set <name> <server,server,...>');
+    const wanted = arg.split(',').map((s) => s.trim()).filter(Boolean);
+    const unknown = wanted.filter((s) => !hubServers.includes(s));
+    if (unknown.length) return usageError(`not in the hub: ${unknown.join(', ')}\nhub has: ${hubServers.join(', ')}`);
+    all[name] = wanted;
+    fs.mkdirSync(HUB_DIR, { recursive: true });
+    writeJSON(BUNDLES(), all);
+    return console.log(`bundle ${name} = ${wanted.join(', ')}`);
+  }
+
+  if (sub === 'apply') {
+    if (!name || !all[name]) return usageError(`unknown bundle: ${name || '(none)'}`);
+    if (!arg) return usageError('bundle apply <name> <project-path|global>');
+    const cfg = readJSON(CLAUDE_JSON);
+    const target = arg === 'global' ? null : path.resolve(arg);
+    if (target !== null && !(cfg.projects || {})[target]) {
+      return usageError(`Claude Code has no project at ${target}`);
+    }
+    // Named differently from the migrate backup on purpose: `revert` means "undo the
+    // migration", so applying a bundle must not become the thing revert rolls back to.
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    fs.copyFileSync(CLAUDE_JSON, `${CLAUDE_JSON}.claw-bundle-backup-${stamp}`);
+
+    const servers = {};
+    for (const s of all[name]) servers[s] = { type: 'http', url: `http://127.0.0.1:${opts.port}/servers/${s}/mcp` };
+    if (target === null) cfg.mcpServers = { ...servers };
+    else cfg.projects[target].mcpServers = servers;
+    writeJSON(CLAUDE_JSON, cfg);
+    console.log(`${arg} now sees exactly: ${all[name].join(', ')}`);
+    console.log('Restart that session to pick it up. `claw-mcp-hub revert` puts it back.');
+    return;
+  }
+
+  usageError(`unknown bundle subcommand: ${sub}`);
+}
+
+function usageError(msg) {
+  console.error(msg);
+  process.exitCode = 1;
+}
+
 const USAGE = `claw-mcp-hub — run your stdio MCP servers once, not once per session.
 
+  claw-mcp-hub doctor                       what your MCP servers cost you right now
   claw-mcp-hub migrate [--dry-run] [--port N] [--exclude REGEX] [--no-service]
   claw-mcp-hub revert
+
+  claw-mcp-hub bundle                       list the hub's servers and your bundles
+  claw-mcp-hub bundle set <name> a,b        define a subset
+  claw-mcp-hub bundle apply <name> <path>   that project sees only those (or: global)
 
   --dry-run        show the plan, write nothing
   --port N         hub port (default ${DEFAULT_PORT})
@@ -373,9 +565,11 @@ function main(argv) {
     timeout: 60000,
     exclude: [STATEFUL],
   };
+  const positional = [];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--dry-run') opts.dryRun = true;
+    if (!a.startsWith('--')) positional.push(a);
+    else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-service') opts.noService = true;
     else if (a === '--no-preflight') opts.noPreflight = true;
     else if (a === '--timeout') opts.timeout = Number(argv[++i]);
@@ -387,6 +581,8 @@ function main(argv) {
     }
   }
   if (cmd === 'migrate') migrate(opts);
+  else if (cmd === 'doctor') doctor(opts);
+  else if (cmd === 'bundle') bundle(positional, opts);
   else if (cmd === 'revert') revert();
   else {
     console.log(USAGE);

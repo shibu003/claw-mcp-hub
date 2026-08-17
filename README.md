@@ -1,12 +1,44 @@
 # claw-mcp-hub
 
-Claude Code starts a **fresh process for every stdio MCP server, in every session**.
-Ten sessions × two MCP servers = twenty processes doing the work of two.
+**Your machine got slow and you don't know which MCP server is doing it.**
 
-`claw-mcp-hub` reads your existing config, moves those servers into **one shared hub**
-([mcp-proxy](https://github.com/sparfenyuk/mcp-proxy)), rewrites the config to point at
-it over HTTP, and installs the hub as a background service. One command, and `revert`
-if you don't like it.
+Claude Code starts a fresh process for every stdio MCP server in every session, and it
+never tells you what that costs. Servers that stopped working months ago keep getting
+spawned and keep failing, silently, in every session you open.
+
+Start here — it writes nothing:
+
+```sh
+npx github:shibu003/claw-mcp-hub doctor
+```
+
+```
+claw-mcp-hub doctor — /Users/you/.claude.json
+  7 stdio entries, 6 distinct servers
+
+  server                starts   time    tools  running now   scopes
+  playwright            ok       7.9s    24     9 × 340 MB    (global)
+  obsidian              ok       0.8s    12     2 × 88 MB     3 scopes
+  old-thing             FAIL     -       -      -             /work/api
+                        └─ Error: Cannot find module '/work/api/mcp/server.mjs'
+
+  running now  : 11 processes, 428 MB resident
+  behind a hub : obsidian — 2 processes / 88 MB today, 1 regardless of how many
+                 sessions you open
+  tool definitions across all of them: 36
+
+  1 server(s) do not start: old-thing
+```
+
+That is the whole product: **the number, the name of what's costing it, and the reason
+the broken one is broken.** Then there are two things you can do about it.
+
+## 1. Fold them into one hub
+
+`migrate` moves your stdio servers into a single shared
+[mcp-proxy](https://github.com/sparfenyuk/mcp-proxy), rewrites the config to reach it over
+HTTP, and installs it as a background service. Every session then talks to servers that
+are already running.
 
 ```
 before                              after
@@ -21,8 +53,6 @@ before                              after
                                             └─────────┘         (started once, by the OS)
 ```
 
-## Use
-
 Requires Node ≥ 18 and [uv](https://docs.astral.sh/uv/getting-started/installation/)
 (the hub runs `uvx mcp-proxy`). macOS (launchd) and Linux (systemd user units).
 
@@ -35,12 +65,29 @@ npx github:shibu003/claw-mcp-hub revert              # undo, from the backup it 
 ```
 claw-mcp-hub — /Users/you/.claude.json
   stdio servers found : 4
+  check obsidian ... starts ok (0.8s)
+  check old-thing ... FAILED: Cannot find module — keeping it local
   move  (global) :: obsidian -> http://127.0.0.1:9101/servers/obsidian/mcp
   move  /work/api :: obsidian -> http://127.0.0.1:9101/servers/obsidian/mcp
   keep  (global) :: playwright (holds a browser/device — sharing it would make sessions fight)
   2 entries across 2 scope(s) -> 1 shared process(es) in 1 hub
   per open session: 2 stdio processes -> 0 (the hub is started once, by the OS)
 ```
+
+## 2. Stop every project from loading every server
+
+Once the hub has them all, a **bundle** is a named subset, and a project can be pointed at
+just that. Fewer servers per session means fewer tool definitions in the context window —
+and the servers you left out are still running in the hub, one keystroke away.
+
+```sh
+claw-mcp-hub bundle                          # what the hub has, and your bundles
+claw-mcp-hub bundle set writing obsidian,fetch
+claw-mcp-hub bundle apply writing ~/notes    # that project now sees exactly those two
+```
+
+`revert` still means "undo the migration", so applying a bundle never becomes the thing
+it rolls back to.
 
 Options: `--port N` (default 9101), `--exclude REGEX` (repeatable, keeps matching
 servers local), `--dry-run`, `--no-service` (write the config, start the hub yourself).
