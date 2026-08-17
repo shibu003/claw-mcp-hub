@@ -114,6 +114,17 @@ assert.strictEqual(hubCfg.obsidian.env.K, 'v');
 assert.ok(!hubCfg.broken, 'a server that fails preflight never reaches the hub config');
 assert.ok(fs.readFileSync(path.join(home, '.mcp-hub', 'run.sh'), 'utf8').includes('--port 9101'));
 
+// prune removes only what fails, and only when told to
+const beforePrune = fs.readFileSync(cfgPath, 'utf8');
+assert.match(run('prune'), /Re-run with --yes/);
+assert.strictEqual(fs.readFileSync(cfgPath, 'utf8'), beforePrune, 'prune without --yes writes nothing');
+run('prune', '--yes');
+const pruned = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+assert.ok(!pruned.mcpServers.broken, 'the dead entry is gone');
+assert.ok(pruned.mcpServers.context7, 'http servers are untouched');
+assert.ok(pruned.mcpServers.obsidian, 'working servers stay');
+assert.strictEqual(fs.readdirSync(home).filter((f) => f.includes('.claw-backup-')).length, 1);
+
 // bundles: a named subset of the hub, applied to one project
 assert.match(run('bundle'), /hub servers: obsidian/);
 run('bundle', 'set', 'minimal', 'obsidian');

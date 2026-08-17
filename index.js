@@ -473,6 +473,50 @@ function revert() {
   console.log(`left     ${path.join(HUB_DIR, 'servers.json')} (delete it yourself — it holds your API keys)`);
 }
 
+// Remove the entries doctor reports as dead. Backed up under its own name so `revert`
+// still means "undo the migration".
+function prune(opts) {
+  const cfg = readJSON(CLAUDE_JSON);
+  const entries = collect(cfg).filter((e) => isStdio(e.server));
+  const verdict = new Map(); // config signature -> error or null
+
+  const doomed = [];
+  for (const e of entries) {
+    const sig = JSON.stringify([e.server.command, e.server.args || [], e.server.env || {}]);
+    if (!verdict.has(sig)) {
+      process.stdout.write(`  check ${e.name} ... `);
+      const r = probeStdio(e.server, opts.timeout);
+      console.log(r.ok ? 'ok' : `FAIL: ${r.error}`);
+      verdict.set(sig, r.ok ? null : r.error);
+    }
+    const err = verdict.get(sig);
+    if (err) doomed.push({ ...e, error: err });
+  }
+
+  if (!doomed.length) return console.log('\nnothing to prune — everything starts.');
+  console.log('');
+  for (const d of doomed) {
+    console.log(`  remove ${d.scope === null ? '(global)' : d.scope} :: ${d.name}`);
+  }
+  if (!opts.yes) {
+    console.log(`\n${doomed.length} entries would be removed. Re-run with --yes to do it.`);
+    return;
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backup = `${CLAUDE_JSON}.claw-prune-backup-${stamp}`;
+  fs.copyFileSync(CLAUDE_JSON, backup);
+  // Re-read at the last moment: Claude Code writes this file too.
+  const fresh = readJSON(CLAUDE_JSON);
+  for (const d of doomed) {
+    const target = d.scope === null ? fresh.mcpServers : (fresh.projects[d.scope] || {}).mcpServers;
+    if (target) delete target[d.name];
+  }
+  writeJSON(CLAUDE_JSON, fresh);
+  console.log(`\nremoved ${doomed.length} dead entries`);
+  console.log(`backup  ${backup}`);
+}
+
 const BUNDLES = () => path.join(HUB_DIR, 'bundles.json');
 const SERVERS = () => path.join(HUB_DIR, 'servers.json');
 
@@ -538,6 +582,7 @@ function usageError(msg) {
 const USAGE = `claw-mcp-hub — run your stdio MCP servers once, not once per session.
 
   claw-mcp-hub doctor                       what your MCP servers cost you right now
+  claw-mcp-hub prune [--yes]                remove the entries that no longer start
   claw-mcp-hub migrate [--dry-run] [--port N] [--exclude REGEX] [--no-service]
   claw-mcp-hub revert
 
@@ -572,6 +617,7 @@ function main(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-service') opts.noService = true;
     else if (a === '--no-preflight') opts.noPreflight = true;
+    else if (a === '--yes') opts.yes = true;
     else if (a === '--timeout') opts.timeout = Number(argv[++i]);
     else if (a === '--port') opts.port = Number(argv[++i]);
     else if (a === '--exclude') opts.exclude.push(new RegExp(argv[++i], 'i'));
@@ -582,6 +628,7 @@ function main(argv) {
   }
   if (cmd === 'migrate') migrate(opts);
   else if (cmd === 'doctor') doctor(opts);
+  else if (cmd === 'prune') prune(opts);
   else if (cmd === 'bundle') bundle(positional, opts);
   else if (cmd === 'revert') revert();
   else {
