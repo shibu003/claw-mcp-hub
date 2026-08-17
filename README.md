@@ -55,6 +55,11 @@ writer wins.
 - **Servers that own a browser or a device are kept local** (`playwright`, `puppeteer`,
   `chrome`, `selenium`, …). Sharing one browser between sessions means sessions fighting
   over the same tab. Add your own with `--exclude`.
+- **Every server has to prove it starts before it is let in.** `mcp-proxy` initializes all
+  of its named servers at boot, so one server that crashes on startup takes the whole hub
+  down and every session loses every server. Each candidate gets a real `initialize`
+  handshake first; the ones that don't answer stay local, where a broken server only
+  breaks itself. Skip with `--no-preflight`, adjust with `--timeout MS`.
 - Same server name with **different** config in two projects → the second gets its own
   hub entry (`name-2`). Identical configs collapse into one process.
 - Project-scoped **`.mcp.json` files are reported but never rewritten** — they are
@@ -81,6 +86,9 @@ One process serving every session is the whole point, and it is also the cost:
   running as you on this machine can call your MCP servers with your keys. It binds to
   `127.0.0.1` only, so nothing off-machine can reach it. On a machine you share with
   other people, don't do this.
+- **Shared fate.** One hub process means one thing to crash. The preflight check keeps
+  known-broken servers out, but a server that dies *later* still restarts the hub (with a
+  10s throttle) and briefly interrupts the others. Check `~/.mcp-hub/hub.log`.
 - **macOS and Linux only.** No Windows service support.
 
 ## Your API keys
@@ -108,6 +116,12 @@ between sessions), [#45880](https://github.com/anthropics/claude-code/issues/458
 node test.js
 ```
 
-Runs against a fixture config in a temp dir; touches nothing real.
+Fixture config in a temp dir, fake stdio MCP servers (one that answers `initialize`, one
+that crashes on startup). Covers the plan, the preflight, and the migrate → revert round
+trip. Touches nothing real and never calls `launchctl`.
+
+Verified end to end separately: two clients initializing against a generated
+`/servers/<name>/mcp` URL get their own MCP session ids while sharing **one** stdio
+process — which is the entire point.
 
 MIT.

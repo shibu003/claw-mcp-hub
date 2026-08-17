@@ -103,6 +103,42 @@ function sharedConfigs(cfg) {
   return found;
 }
 
+// Speak one round of MCP to a stdio server: send initialize, expect a result back.
+// Returns null when the server answers, or a short reason when it doesn't.
+function probeStdio(server, timeout = 60000) {
+  const req = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'claw-mcp-hub', version: '0' },
+    },
+  });
+  const r = spawnSync(server.command, server.args, {
+    input: req + '\n',
+    env: { ...process.env, ...server.env },
+    encoding: 'utf8',
+    timeout,
+    killSignal: 'SIGKILL',
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  if (r.error && r.error.code === 'ENOENT') return `${server.command} not found`;
+  if (r.error && r.error.code === 'ETIMEDOUT') return `no answer in ${Math.round(timeout / 1000)}s`;
+  if (r.error) return r.error.code || String(r.error.message).slice(0, 60);
+  for (const line of (r.stdout || '').split('\n')) {
+    if (!line.trim().startsWith('{')) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.result && msg.result.protocolVersion) return null;
+      if (msg.error) return String(msg.error.message).slice(0, 60);
+    } catch {}
+  }
+  const stderr = (r.stderr || '').trim().split('\n').filter(Boolean).pop() || 'no MCP response';
+  return stderr.slice(0, 80);
+}
+
 function portInUse(port) {
   // ponytail: a 200ms connect attempt beats parsing lsof output.
   const probe = spawnSync(process.execPath, ['-e', `
@@ -146,6 +182,7 @@ function installAgent(runSh) {
   <key>ProgramArguments</key><array><string>${runSh}</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
   <key>StandardOutPath</key><string>${log}</string>
   <key>StandardErrorPath</key><string>${log}</string>
 </dict>
@@ -166,6 +203,7 @@ Description=claw-mcp-hub
 [Service]
 ExecStart=${runSh}
 Restart=always
+RestartSec=10
 
 [Install]
 WantedBy=default.target
@@ -203,16 +241,34 @@ const backups = () =>
 function migrate(opts) {
   const cfg = readJSON(CLAUDE_JSON);
   const entries = collect(cfg);
-  const { rewrites, hub, skipped } = plan(entries, opts);
+  const { rewrites: planned, hub, skipped } = plan(entries, opts);
 
-  const sessions = new Set(rewrites.map((r) => r.scope)).size || 1;
   console.log(`claw-mcp-hub — ${CLAUDE_JSON}`);
   console.log(`  stdio servers found : ${entries.filter((e) => isStdio(e.server)).length}`);
+
+  // One server that fails to start takes the whole hub down with it — mcp-proxy exits,
+  // and every session loses every server. So a server has to prove it starts before it
+  // is allowed in. First run can be slow: uvx/npx may be downloading the package.
+  if (!opts.noPreflight) {
+    for (const [hubName, server] of Object.entries(hub)) {
+      process.stdout.write(`  check ${hubName} ... `);
+      const err = probeStdio(server, opts.timeout);
+      console.log(err ? `FAILED: ${err} — keeping it local` : 'starts ok');
+      if (err) delete hub[hubName];
+    }
+  }
+  const rewrites = planned.filter((r) => hub[r.hubName]);
+  for (const r of planned.filter((r) => !hub[r.hubName])) {
+    skipped.push({ ...r, why: 'it does not start — in a shared hub it would take the others down' });
+  }
+
+  const sessions = new Set(rewrites.map((r) => r.scope)).size || 1;
   for (const r of rewrites) {
     console.log(`  move  ${r.scope === null ? '(global)' : r.scope} :: ${r.name} -> ${r.url}`);
   }
   for (const s of skipped) {
-    console.log(`  keep  ${s.scope === null ? '(global)' : s.scope} :: ${s.name} (holds a browser/device — sharing it would make sessions fight)`);
+    const why = s.why || 'holds a browser/device — sharing it would make sessions fight';
+    console.log(`  keep  ${s.scope === null ? '(global)' : s.scope} :: ${s.name} (${why})`);
   }
   for (const s of sharedConfigs(cfg)) {
     console.log(`  keep  ${s.path} :: ${s.names.join(', ')} (shared with your team — rewriting it would break collaborators)`);
@@ -301,17 +357,28 @@ const USAGE = `claw-mcp-hub — run your stdio MCP servers once, not once per se
   --port N         hub port (default ${DEFAULT_PORT})
   --exclude REGEX  also keep servers whose name matches (repeatable)
   --no-service     write the config and run.sh, but don't install launchd/systemd
+  --no-preflight   skip the "does this server actually start" check
+  --timeout MS     how long a server gets to answer initialize (default 60000)
 
 Quit Claude Code before migrating: it writes ~/.claude.json too.
 `;
 
 function main(argv) {
   const cmd = argv[0];
-  const opts = { port: DEFAULT_PORT, dryRun: false, noService: false, exclude: [STATEFUL] };
+  const opts = {
+    port: DEFAULT_PORT,
+    dryRun: false,
+    noService: false,
+    noPreflight: false,
+    timeout: 60000,
+    exclude: [STATEFUL],
+  };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-service') opts.noService = true;
+    else if (a === '--no-preflight') opts.noPreflight = true;
+    else if (a === '--timeout') opts.timeout = Number(argv[++i]);
     else if (a === '--port') opts.port = Number(argv[++i]);
     else if (a === '--exclude') opts.exclude.push(new RegExp(argv[++i], 'i'));
     else {
@@ -329,4 +396,4 @@ function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2));
 
-module.exports = { collect, plan, applyRewrites, isStdio, sharedConfigs, STATEFUL };
+module.exports = { collect, plan, applyRewrites, isStdio, sharedConfigs, probeStdio, STATEFUL };

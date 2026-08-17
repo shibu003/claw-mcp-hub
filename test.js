@@ -6,17 +6,32 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { collect, plan } = require('./index.js');
+const { collect, plan, probeStdio } = require('./index.js');
 
+// Two fake stdio MCP servers: one answers initialize, one dies on startup.
+const ANSWERS = `process.stdin.once('data', () => process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', id: 1,
+  result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'fake', version: '0' } },
+}) + '\\n'))`;
+const DIES = `console.error('ImportError: boom'); process.exit(1)`;
+const node = process.execPath;
+
+assert.strictEqual(probeStdio({ command: node, args: ['-e', ANSWERS] }, 10000), null);
+assert.match(probeStdio({ command: node, args: ['-e', DIES] }, 10000), /ImportError/);
+assert.match(probeStdio({ command: 'definitely-not-a-real-binary', args: [] }, 10000), /not found/);
+
+const good = { type: 'stdio', command: node, args: ['-e', ANSWERS], env: { K: 'v' } };
+const goodV2 = { type: 'stdio', command: node, args: ['-e', ANSWERS, 'v2'] };
 const fixture = {
   mcpServers: {
-    obsidian: { type: 'stdio', command: 'uvx', args: ['mcp-obsidian'], env: { K: 'v' } },
+    obsidian: good,
     context7: { type: 'http', url: 'https://mcp.context7.com/mcp' },
     playwright: { type: 'stdio', command: 'npx', args: ['@playwright/mcp@latest'] },
+    broken: { type: 'stdio', command: node, args: ['-e', DIES] },
   },
   projects: {
-    '/a': { mcpServers: { obsidian: { type: 'stdio', command: 'uvx', args: ['mcp-obsidian'], env: { K: 'v' } } } },
-    '/b': { mcpServers: { obsidian: { type: 'stdio', command: 'uvx', args: ['mcp-obsidian@2'] } } },
+    '/a': { mcpServers: { obsidian: good } },
+    '/b': { mcpServers: { obsidian: goodV2 } },
     '/c': { mcpServers: {} },
   },
 };
@@ -28,12 +43,11 @@ assert.deepStrictEqual(skipped.map((s) => s.name), ['playwright']);
 assert.ok(!rewrites.some((r) => r.name === 'context7'));
 
 // identical configs collapse to one hub process; a different config gets its own name
-assert.deepStrictEqual(Object.keys(hub).sort(), ['obsidian', 'obsidian-2']);
-assert.strictEqual(rewrites.length, 3);
+assert.deepStrictEqual(Object.keys(hub).sort(), ['broken', 'obsidian', 'obsidian-2']);
 assert.strictEqual(rewrites.find((r) => r.scope === '/a').hubName, 'obsidian');
 assert.strictEqual(rewrites.find((r) => r.scope === '/b').hubName, 'obsidian-2');
 assert.strictEqual(
-  rewrites.find((r) => r.scope === null).url,
+  rewrites.find((r) => r.scope === null && r.name === 'obsidian').url,
   'http://127.0.0.1:9101/servers/obsidian/mcp',
 );
 
@@ -42,22 +56,24 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claw-hub-test-'));
 const cfgPath = path.join(home, '.claude.json');
 fs.writeFileSync(cfgPath, JSON.stringify(fixture));
 const before = fs.readFileSync(cfgPath, 'utf8');
-const out = execFileSync(process.execPath, [path.join(__dirname, 'index.js'), 'migrate', '--dry-run'], {
-  env: { ...process.env, HOME: home },
-  encoding: 'utf8',
-});
-assert.strictEqual(fs.readFileSync(cfgPath, 'utf8'), before);
-assert.ok(out.includes('dry run'));
-assert.ok(out.includes('3 entries'));
-assert.strictEqual(fs.existsSync(path.join(home, '.mcp-hub')), false);
-
-// migrate -> revert round trip. --no-service keeps launchd/systemd out of the test.
 const run = (...args) =>
-  execFileSync(process.execPath, [path.join(__dirname, 'index.js'), ...args], {
+  execFileSync(node, [path.join(__dirname, 'index.js'), ...args], {
     env: { ...process.env, HOME: home },
     encoding: 'utf8',
   });
 
+const dry = run('migrate', '--dry-run');
+assert.strictEqual(fs.readFileSync(cfgPath, 'utf8'), before);
+assert.ok(dry.includes('dry run'));
+assert.strictEqual(fs.existsSync(path.join(home, '.mcp-hub')), false);
+
+// a server that can't start must not be let into the hub: it would take the others down
+assert.match(dry, /check broken \.\.\. FAILED/);
+assert.match(dry, /keep {2}\(global\) :: broken \(it does not start/);
+assert.match(dry, /check obsidian \.\.\. starts ok/);
+assert.ok(dry.includes('3 entries'), dry);
+
+// migrate -> revert round trip. --no-service keeps launchd/systemd out of the test.
 run('migrate', '--no-service');
 const migrated = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 assert.deepStrictEqual(migrated.mcpServers.obsidian, {
@@ -66,10 +82,14 @@ assert.deepStrictEqual(migrated.mcpServers.obsidian, {
 });
 assert.deepStrictEqual(migrated.mcpServers.playwright, fixture.mcpServers.playwright);
 assert.deepStrictEqual(migrated.mcpServers.context7, fixture.mcpServers.context7);
+assert.deepStrictEqual(migrated.mcpServers.broken, fixture.mcpServers.broken);
 
 const serversPath = path.join(home, '.mcp-hub', 'servers.json');
+const hubCfg = JSON.parse(fs.readFileSync(serversPath, 'utf8')).mcpServers;
 assert.strictEqual(fs.statSync(serversPath).mode & 0o777, 0o600, 'servers.json holds API keys');
-assert.strictEqual(JSON.parse(fs.readFileSync(serversPath, 'utf8')).mcpServers.obsidian.env.K, 'v');
+assert.strictEqual(hubCfg.obsidian.env.K, 'v');
+assert.ok(!hubCfg.broken, 'a server that fails preflight never reaches the hub config');
+assert.ok(fs.readFileSync(path.join(home, '.mcp-hub', 'run.sh'), 'utf8').includes('--port 9101'));
 
 // Claude Code keeps writing this file after the migration; revert must not undo that.
 const after = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
